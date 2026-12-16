@@ -333,6 +333,9 @@ func (c *serverConn) run(sctx context.Context) {
 			data        []byte
 			closeStream bool
 			streaming   bool
+			// decrementActive reports whether closing the stream must
+			// decrement the active counter.
+			decrementActive bool
 		}
 	)
 
@@ -467,11 +470,12 @@ func (c *serverConn) run(sctx context.Context) {
 				respond := func(status *status.Status, data []byte, streaming, closeStream bool) error {
 					select {
 					case responses <- response{
-						id:          id,
-						status:      status,
-						data:        data,
-						closeStream: closeStream,
-						streaming:   streaming,
+						id:              id,
+						status:          status,
+						data:            data,
+						closeStream:     closeStream,
+						streaming:       streaming,
+						decrementActive: true,
 					}:
 					case <-done:
 						return ErrClosed
@@ -554,7 +558,9 @@ func (c *serverConn) run(sctx context.Context) {
 				// the server is localClosed but not remoteClosed. Once the server
 				// is closing, the whole stream may be considered finished
 				streams.Delete(response.id)
-				atomic.AddInt32(&active, -1)
+				if response.decrementActive {
+					atomic.AddInt32(&active, -1)
+				}
 			}
 		case err := <-recvErr:
 			// TODO(stevvooe): Not wildly clear what we should do in this
