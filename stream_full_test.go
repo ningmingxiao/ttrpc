@@ -18,6 +18,7 @@ package ttrpc
 
 import (
 	"context"
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -234,5 +235,83 @@ func TestStreamFullOnServer(t *testing.T) {
 	}
 	if resp.Seq != 100 {
 		t.Fatalf("unexpected sequence: got %d, want 100", resp.Seq)
+	}
+}
+
+// TestStreamTearDownCancelsHandler verifies that when the server aborts a
+// stream on its own (here: the receive buffer fills up and data() returns
+// ErrStreamFull), the handler context is cancelled.
+//
+// Without the cancellation the handler stays blocked in RecvMsg forever, the
+// connection's active counter never drops back to zero and Server.Shutdown
+// can never complete while the client keeps the connection open.
+func TestStreamTearDownCancelsHandler(t *testing.T) {
+	var (
+		ctx             = context.Background()
+		server          = mustServer(t)(NewServer())
+		addr, listener  = newTestListener(t)
+		client, cleanup = newTestClient(t, addr)
+		serviceName     = "streamService"
+		handlerReady    = make(chan struct{})
+		handlerDone     = make(chan error, 1)
+	)
+
+	defer listener.Close()
+	defer cleanup()
+
+	server.RegisterService(serviceName, &ServiceDesc{
+		Streams: map[string]Stream{
+			"SlowConsumer": {
+				Handler: func(ctx context.Context, _ StreamServer) (any, error) {
+					close(handlerReady)
+					// Never consume: block until the server cancels the
+					// stream context.
+					<-ctx.Done()
+					handlerDone <- ctx.Err()
+					return nil, ctx.Err()
+				},
+				StreamingClient: true,
+			},
+		},
+	})
+
+	go server.Serve(ctx, listener)
+	defer server.Close()
+
+	stream, err := client.NewStream(ctx, &StreamDesc{StreamingClient: true}, serviceName, "SlowConsumer", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-handlerReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for handler to start")
+	}
+
+	// Fill the server side receive buffer. The message past its capacity
+	// makes data() wait for its 1s timeout and then tear the stream down
+	// with ErrStreamFull.
+	for i := 0; i < streamRecvBufferSize+5; i++ {
+		if err := stream.SendMsg(&internal.EchoPayload{Seq: int64(i)}); err != nil {
+			break
+		}
+	}
+
+	select {
+	case err := <-handlerDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected handler context to be canceled, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler was not cancelled after the stream was torn down")
+	}
+
+	// With the handler released, the connection must return to idle so a
+	// graceful shutdown can complete.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("server shutdown blocked by torn down stream: %v", err)
 	}
 }

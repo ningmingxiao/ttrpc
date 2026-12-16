@@ -139,6 +139,7 @@ func (s *serviceSet) handle(ctx context.Context, req *Request, respond func(*sta
 		}
 		sh := &streamHandler{
 			ctx:     ctx,
+			cancel:  cancel,
 			respond: respond,
 			recv:    make(chan Unmarshaler, recvBuf),
 			info:    info,
@@ -177,6 +178,7 @@ const streamRecvBufferSize = 64
 
 type streamHandler struct {
 	ctx     context.Context
+	cancel  context.CancelFunc
 	respond func(*status.Status, []byte, bool, bool) error
 	recv    chan Unmarshaler
 	info    *StreamServerInfo

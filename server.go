@@ -557,7 +557,13 @@ func (c *serverConn) run(sctx context.Context) {
 				// The ttrpc protocol currently does not support the case where
 				// the server is localClosed but not remoteClosed. Once the server
 				// is closing, the whole stream may be considered finished
-				streams.Delete(response.id)
+				if v, ok := streams.LoadAndDelete(response.id); ok && !response.decrementActive {
+					// The stream was aborted by the server rather than closed by
+					// its handler (invalid data, full receive buffer, ...). Cancel
+					// the handler context so it does not stay blocked in RecvMsg
+					// forever while still holding an active slot on the connection.
+					v.(*streamHandler).cancel()
+				}
 				if response.decrementActive {
 					atomic.AddInt32(&active, -1)
 				}
